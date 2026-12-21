@@ -1,8 +1,13 @@
 package me.y9san9.aqueue
 
-import kotlinx.coroutines.*
+import kotlinx.atomicfu.locks.SynchronizedObject
+import kotlinx.atomicfu.locks.synchronized
+import kotlinx.coroutines.async
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import kotlin.coroutines.ContinuationInterceptor
 import kotlin.coroutines.CoroutineContext
 import kotlin.js.JsName
 
@@ -15,12 +20,11 @@ public fun AQueue(): AQueue {
 }
 
 /**
- * An implementation of [AQueue] that join jobs discriminated by key.
- * It is kind of like LinkedList works, because every job saves reference
- * to the previous job.
+ * Serializes requests with a fair [Mutex] per active key.
  */
 public class LinkedAQueue : AQueue {
-    private val pendingMap = PendingMap()
+    private val queuesLock = SynchronizedObject()
+    private val queues = mutableMapOf<Any, Queue>()
 
     /**
      * Executes [block] with fine-grained control over concurrency
@@ -33,48 +37,33 @@ public class LinkedAQueue : AQueue {
         key: Any?,
         context: CoroutineContext,
         block: suspend () -> T
-    ): T = coroutineScope {
-        val scope = this
-
-        suspendCancellableCoroutine { continuation ->
-            launch(start = CoroutineStart.UNDISPATCHED) {
-                pendingMap.putPending(key) { pendingJob ->
-                    launch(context) {
-                        pendingJob?.join()
-                        val result = runCatching { block() }
-                        pendingMap.finishPendingJob(key, coroutineContext.job)
-                        continuation.resumeWith(result)
-                    }
-                }
-            }
-            continuation.invokeOnCancellation { cancellation ->
-                if (cancellation is CancellationException) scope.cancel(cancellation)
-            }
+    ): T = withKey(key) {
+        val dispatcher = context[ContinuationInterceptor]
+        if (dispatcher != null && dispatcher != currentCoroutineContext()[ContinuationInterceptor]) {
+            withContext(context) { block() }
+        } else {
+            // mapInAQueue submits undispatched. Keep blocking transforms off the collector's call stack.
+            withContext(context) { async { block() }.await() }
         }
     }
-}
 
-private class PendingMap {
-    val mutex = Mutex()
-    val map = mutableMapOf<Any, Job>()
+    private suspend inline fun <T> withKey(key: Any?, block: () -> T): T {
+        key ?: return block()
 
-    suspend inline fun putPending(
-        key: Any?, block: (Job?) -> Job
-    ) {
-        mutex.withLock {
-            val previous = map[key]
-            val pending = block(previous)
-            if (key != null) {
-                map[key] = pending
+        val queue = synchronized(queuesLock) {
+            queues.getOrPut(key) { Queue() }.also { it.users++ }
+        }
+        try {
+            return queue.mutex.withLock { block() }
+        } finally {
+            synchronized(queuesLock) {
+                if (--queue.users == 0) queues.remove(key)
             }
         }
     }
 
-    suspend fun finishPendingJob(key: Any?, job: Job) {
-        key ?: return
-        mutex.withLock {
-            val mapJob = map[key]?.job
-            if (mapJob === job) map.remove(key)
-        }
+    private class Queue {
+        val mutex = Mutex()
+        var users = 0
     }
 }
